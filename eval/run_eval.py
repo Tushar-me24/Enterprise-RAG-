@@ -94,6 +94,12 @@ def percentile(values, p):
     return ordered[idx]
 
 
+def is_rate_limit(error_text):
+    """True for API quota errors (HTTP 429 / RateLimitError). These say nothing about answer quality."""
+    t = (error_text or "").lower()
+    return "ratelimit" in t or "rate limit" in t or "429" in t
+
+
 def pct(n, total):
     return f"{(100 * n / total):.0f}%" if total else "n/a"
 
@@ -104,17 +110,22 @@ def main():
     parser.add_argument("--category", default=None, help="run only one category, e.g. kb")
     parser.add_argument("--delay", type=float, default=1.0, help="seconds to wait between questions (API rate limits)")
     parser.add_argument("--max-latency", type=float, default=15.0, help="latency threshold in seconds")
+    parser.add_argument("--ids", default=None, help="comma-separated question ids to run, e.g. kb-05,kb-06")
     parser.add_argument("--verbose", action="store_true", help="show INFO logs (e.g. API retry / rate-limit messages)")
     args = parser.parse_args()
     if args.verbose:
         logging.basicConfig(level=logging.INFO)
 
     cases = load_cases(args.dataset, args.category)
+    if args.ids:
+        wanted = {x.strip() for x in args.ids.split(",")}
+        cases = [c for c in cases if c["id"] in wanted]
     if not cases:
         print("No questions found.")
         return
 
     results = []
+    consecutive_rate_limits = 0
     for i, case in enumerate(cases, 1):
         error = None
         start = time.perf_counter()
@@ -124,6 +135,7 @@ def main():
             out, error = {}, f"{type(e).__name__}: {e}"
         latency = time.perf_counter() - start
 
+        rate_limited = is_rate_limit(error)
         checks = evaluate(case, out, latency, args.max_latency)
         passed = error is None and all(checks[c] for c in QUALITY_CHECKS)
 
@@ -141,12 +153,40 @@ def main():
             "citations": out.get("citations", []),
             "trace": out.get("trace", []),
             "error": error,
+            "rate_limited": rate_limited,
         })
-        print(f"[{i:02d}/{len(cases)}] {'PASS' if passed else 'FAIL'}  {case['id']:<16} {latency:5.1f}s  source={out.get('source_used', '-')}")
+        status = "SKIP" if rate_limited else ("PASS" if passed else "FAIL")
+        print(f"[{i:02d}/{len(cases)}] {status}  {case['id']:<16} {latency:5.1f}s  source={out.get('source_used', '-')}")
+
+        consecutive_rate_limits = consecutive_rate_limits + 1 if rate_limited else 0
+        if consecutive_rate_limits >= 3:
+            print("\nSTOPPED: 3 questions in a row hit the Groq rate limit (daily token quota).")
+            print("Wait for the quota to free up, or switch models, then re-run the skipped questions with --ids.")
+            break
         time.sleep(args.delay)
 
-    # ---- summary ----
+    # ---- summary (rate-limited questions are NOT scored) ----
+    skipped = [r for r in results if r["rate_limited"]]
+    all_results = results
+    results = [r for r in results if not r["rate_limited"]]
+    not_run = len(cases) - len(all_results)
+    if skipped or not_run:
+        print("\n" + "!" * 60)
+        print(f"NOT SCORED: {len(skipped)} question(s) hit the Groq rate limit and {not_run} were never run.")
+        print("The numbers below cover only the questions that actually ran.")
+        ran_ok = {r["id"] for r in all_results if not r["rate_limited"]}
+        print("Re-run the rest with:  --ids " + ",".join(c["id"] for c in cases if c["id"] not in ran_ok))
+        print("!" * 60)
+    if not results:
+        print("\nNo question ran successfully, so there is no score.")
+        results = []
     total = len(results)
+    if total == 0:
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        with open(RESULTS_DIR / f"eval_{stamp}.json", "w", encoding="utf-8") as f:
+            json.dump(all_results, f, indent=2, ensure_ascii=False)
+        return
     n_pass = sum(r["passed"] for r in results)
     latencies = [r["latency_s"] for r in results]
 
@@ -188,13 +228,13 @@ def main():
     csv_path = RESULTS_DIR / f"eval_{stamp}.csv"
 
     with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2, ensure_ascii=False)
+        json.dump(all_results, f, indent=2, ensure_ascii=False)
 
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["id", "category", "question", "passed", "route", "accuracy", "no_forbidden",
                          "grounding", "latency_ok", "latency_s", "expected_source", "source_used", "error"])
-        for r in results:
+        for r in all_results:
             c = r["checks"]
             writer.writerow([r["id"], r["category"], r["question"], r["passed"], c["route"], c["accuracy"],
                              c["no_forbidden"], c["grounding"], c["latency_ok"], r["latency_s"],

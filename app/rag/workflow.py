@@ -1,4 +1,6 @@
+import functools
 import logging
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -14,7 +16,18 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 _llm = None
+_fast_llm = None
 _web_search = None
+
+
+def _make_llm(model):
+    """Build a ChatGroq client. Optional: GROQ_REASONING_EFFORT=low|medium|high (gpt-oss models only)
+    cuts hidden reasoning tokens, which lowers both latency and token use."""
+    kwargs = {"model": model, "temperature": 0, "api_key": settings.groq_api_key}
+    effort = getattr(settings, "groq_reasoning_effort", "") or ""
+    if effort and "gpt-oss" in model:
+        kwargs["reasoning_effort"] = effort
+    return ChatGroq(**kwargs)
 
 
 def llm():
@@ -22,12 +35,24 @@ def llm():
     if _llm is None:
         if not settings.groq_api_key:
             raise RuntimeError("GROQ_API_KEY is missing")
-        _llm = ChatGroq(
-            model=settings.groq_model,
-            temperature=0,
-            api_key=settings.groq_api_key,
-        )
+        _llm = _make_llm(settings.groq_model)
     return _llm
+
+
+def fast_llm():
+    """Cheaper model for routing, grading and query rewriting.
+
+    Set GROQ_FAST_MODEL in .env (and add `groq_fast_model: str = ""` to Settings) to use a
+    smaller model for these steps. Each Groq model has its own daily token budget, so this
+    spreads usage and saves tokens on the main model. If unset, the main model is used.
+    """
+    global _fast_llm
+    model = getattr(settings, "groq_fast_model", "") or ""
+    if not model:
+        return llm()
+    if _fast_llm is None:
+        _fast_llm = _make_llm(model)
+    return _fast_llm
 
 
 def web_search_tool():
@@ -46,6 +71,19 @@ def web_search_tool():
 
 
 # ---------------------------------------------------------------- helpers
+
+def timed(fn):
+    """Append how long a node took to its trace line, e.g. 'KB evidence grade → GOOD (1.4s)'."""
+    @functools.wraps(fn)
+    def wrapper(state):
+        start = time.perf_counter()
+        out = fn(state)
+        took = time.perf_counter() - start
+        if out.get("trace"):
+            out["trace"] = [*out["trace"][:-1], f"{out['trace'][-1]} ({took:.1f}s)"]
+        return out
+    return wrapper
+
 
 def add_trace(state: AgentState, message: str):
     return [*state.get("trace", []), message]
@@ -82,7 +120,7 @@ def kb_context(docs):
 # ------------------------------------------------------------------ nodes
 
 def route_question(state: AgentState):
-    router = llm().with_structured_output(RouteDecision, method="json_mode")
+    router = fast_llm().with_structured_output(RouteDecision, method="json_mode")
 
     prompt = f"""You are a triage router for Nexora Technologies' internal knowledge assistant.
 Classify the employee's question into exactly one route.
@@ -126,7 +164,7 @@ def retrieve_kb(state: AgentState):
 
 
 def grade_kb(state: AgentState):
-    grader = llm().with_structured_output(EvidenceGrade, method="json_mode")
+    grader = fast_llm().with_structured_output(EvidenceGrade, method="json_mode")
     grade = grader.invoke(f"""
 You grade evidence for a company knowledge assistant.
 
@@ -158,7 +196,7 @@ def after_kb(state: AgentState) -> Literal["generate_from_kb", "rewrite_query", 
 
 
 def rewrite_query(state: AgentState):
-    rewritten = llm().invoke(f"""
+    rewritten = fast_llm().invoke(f"""
 A search over the company knowledge base did not return enough evidence for this question.
 Write ONE alternative search query that keeps the intent but uses different wording: synonyms, the
 likely policy or section name, and key terms. Do not answer the question. Return only the query.
@@ -220,7 +258,7 @@ def search_web(state: AgentState):
 
 
 def grade_web(state: AgentState):
-    grader = llm().with_structured_output(EvidenceGrade, method="json_mode")
+    grader = fast_llm().with_structured_output(EvidenceGrade, method="json_mode")
     grade = grader.invoke(f"""
 Question: {state['question']}
 
@@ -298,7 +336,7 @@ def build_graph():
         "direct_answer": direct_answer,
         "insufficient": insufficient,
     }.items():
-        graph.add_node(name, fn)
+        graph.add_node(name, timed(fn))
 
     graph.add_edge(START, "route_question")
     graph.add_conditional_edges("route_question", route_after_router, {
@@ -331,7 +369,34 @@ def build_graph():
 agent_graph = build_graph()
 
 
-def ask(question: str):
+_ANSWER_CACHE = {}
+_CACHE_TTL_S = 3600
+_CACHE_MAX = 200
+
+
+def clear_cache():
+    """Call after re-ingesting documents so old answers are not served."""
+    _ANSWER_CACHE.clear()
+
+
+def ask(question: str, use_cache: bool = True):
+    key = " ".join(question.lower().split())
+    if use_cache and key in _ANSWER_CACHE:
+        saved_at, cached = _ANSWER_CACHE[key]
+        if time.time() - saved_at < _CACHE_TTL_S:
+            hit = dict(cached)
+            hit["trace"] = [*cached["trace"], "Cache hit → no model calls (0.0s)"]
+            return hit
+    result = _run_graph(question)
+    # only cache answers that came from the private KB; web answers go stale and refusals may be temporary
+    if use_cache and result.get("source_used") == "private_kb":
+        if len(_ANSWER_CACHE) >= _CACHE_MAX:
+            _ANSWER_CACHE.pop(next(iter(_ANSWER_CACHE)))
+        _ANSWER_CACHE[key] = (time.time(), result)
+    return result
+
+
+def _run_graph(question: str):
     initial: AgentState = {
         "question": question,
         "current_query": question,

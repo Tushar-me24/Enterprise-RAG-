@@ -4,6 +4,8 @@ from pinecone import Pinecone, ServerlessSpec
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_pinecone import PineconeVectorStore
 from app.core.config import get_settings
+from app.services.ids import make_ids, stale_ids
+
 
 settings = get_settings()
 
@@ -103,5 +105,8 @@ def get_retriever():
 
 
 def add_documents(chunks):
+    ids = make_ids(chunks)
     store = get_vectorstore()
-    return store.add_documents(chunks)
+    store.add_documents(chunks, ids=ids)
+    store.delete(ids=stale_ids(chunks))   # removes leftovers if a file got shorter
+    return ids
